@@ -4,6 +4,7 @@ function barcode_to_zip(imagePath, outputZipPath)
 %
 %   barcode_to_zip(imagePath, outputZipPath)
 %
+
     % ---- 1. Load, binarize, crop quiet zone --------------------------
     % Load the image. Handle grayscale (uint8), RGB, logical, and
     % palette-indexed PNGs. Some imwrite paths in Octave/MATLAB save
@@ -22,7 +23,15 @@ function barcode_to_zip(imagePath, outputZipPath)
     else
         img = uint8(img);
     end
-    bw = img < 128;
+    % Adaptive threshold: for scanned images the darkest pixels are no
+    % longer at 0 and the lightest aren't 255, so a fixed threshold at
+    % 128 can misclassify. Use the midpoint between min and max of the
+    % central 90% of the image (trim extremes to avoid outlier pixels).
+    vals = sort(img(:));
+    lo = vals(max(1, round(numel(vals) * 0.05)));
+    hi = vals(min(numel(vals), round(numel(vals) * 0.95)));
+    thresh = (double(lo) + double(hi)) / 2;
+    bw = img < thresh;
 
     % Sanity check: a real barcode image is never all-black.
     if all(bw(:))
@@ -43,46 +52,57 @@ function barcode_to_zip(imagePath, outputZipPath)
     bw = bw(r1:r2, c1:c2);
     [H, W] = size(bw);
 
-    % ---- 2. Module size from solid bottom finder bar -----------------
-    midCol  = round(W / 2);
-    botRun = 0;
-    for y = H:-1:1
-        if bw(y, midCol), botRun = botRun + 1; else, break; end
-    end
-    midRow = round(H / 2);
-    leftRun = 0;
-    for x = 1:W
-        if bw(midRow, x), leftRun = leftRun + 1; else, break; end
-    end
-    if botRun >= 1
-        moduleSize = min(leftRun, botRun);
-    else
-        moduleSize = leftRun;
+    % ---- 2. Determine grid dimensions -------------------------------
+    % Count modules directly by examining the top and right timing
+    % patterns, which alternate black/white every module. This is more
+    % robust than measuring the thickness of the finder bars, which can
+    % be distorted by scanning, printing, or adjacent black data modules.
+    %
+    % Approach: take a thin strip adjacent to the edge, compute a
+    % majority-vote binary vector, run-length encode it, drop the first
+    % and last runs if they are much shorter than the median run length
+    % (edge-effect artifacts from cropping), and count the remaining
+    % transitions. For a symbol of N modules the result is N-2
+    % transitions (the corner-fix merges two modules at one end).
+    topBandH = max(3, round(H * 0.01));
+    topBand  = bw(1:topBandH, :);
+    topVec   = mean(double(topBand), 1) > 0.5;
+    N_top    = countTimingModules(topVec);
+
+    rightBandW = max(3, round(W * 0.01));
+    rightBand  = bw(:, end-rightBandW+1:end);
+    rightVec   = mean(double(rightBand), 2) > 0.5;
+    N_right    = countTimingModules(rightVec(:)');
+
+    N = max(N_top, N_right);
+    fprintf('timing: top -> N=%d, right -> N=%d, chosen N=%d\n', ...
+            N_top, N_right, N);
+
+    if N < 8
+        error(['Module grid detection failed (N=%d). Make sure the ' ...
+               'image is axis-aligned, un-inverted, and has a quiet ' ...
+               'zone around the barcode.'], N);
     end
 
-    % Another sanity check: a 1-module grid means something went wrong
-    % with detection. Real symbols have at least a few dozen modules.
-    estimatedN = round((H + W) / (2 * max(moduleSize, 1)));
-    if estimatedN < 8
-        error(['Module-size detection failed (got moduleSize=%d, ' ...
-               'grid=%dx%d). This usually means the image is ' ...
-               'mostly-black, inverted, or the quiet zone is missing.'], ...
-               moduleSize, estimatedN, estimatedN);
-    end
-    if moduleSize < 1
-        error('Could not detect module size.');
-    end
-    fprintf('moduleSize = %d px\n', moduleSize);
-    N = round((H + W) / (2 * moduleSize));
-    fprintf('grid = %dx%d modules\n', N, N);
+    % Fractional module size (do not round; we'll use doubles when sampling)
+    modH = H / N;
+    modW = W / N;
+    fprintf('moduleSize ~= %.2f x %.2f px, grid = %dx%d\n', modW, modH, N, N);
 
-    % ---- 3. Sample each module at its center -------------------------
+    % ---- 3. Sample each module, averaging a small region --------------
+    % For pristine images a single center sample is fine, but for scans
+    % we average a small square around the module center to suppress
+    % isolated noise pixels. Sample region = half the module, at least 1 px.
     grid = zeros(N, N, 'uint8');
+    sampleHalf = max(0, floor(min(modH, modW) / 4));
     for r = 1:N
+        cy = round((r - 0.5) * modH);
         for c = 1:N
-            y = max(1, min(H, round((r - 0.5) * moduleSize)));
-            x = max(1, min(W, round((c - 0.5) * moduleSize)));
-            grid(r, c) = bw(y, x);
+            cx = round((c - 0.5) * modW);
+            y0 = max(1, cy - sampleHalf); y1 = min(H, cy + sampleHalf);
+            x0 = max(1, cx - sampleHalf); x1 = min(W, cx + sampleHalf);
+            patch = bw(y0:y1, x0:x1);
+            grid(r, c) = mean(patch(:)) > 0.5;
         end
     end
 
@@ -239,4 +259,36 @@ function c = local_crc32(data)
         c = bitxor(bitshift(c, -8), tbl(idx));
     end
     c = bitxor(c, uint32(hex2dec('FFFFFFFF')));
+end
+
+% =====================================================================
+% Count modules in an alternating timing-pattern vector, robustly.
+% The encoder forces the two corner modules of each timing row/col to
+% black, which merges the first and last modules into a longer run;
+% there are therefore N-2 transitions for a grid of N modules.
+% Run-length-encode the vector, drop short runs at the two ends that
+% come from cropping inaccuracy, and return transitions + 2.
+% =====================================================================
+function N = countTimingModules(vec)
+    vec = logical(vec(:)');
+    if numel(vec) < 4
+        N = 0; return;
+    end
+    % Run-length encode
+    idx = [0, find(vec(2:end) ~= vec(1:end-1)), numel(vec)];
+    runLens = diff(idx);
+    if numel(runLens) < 3
+        N = numel(runLens) + 1; return;
+    end
+    % Typical module length: median of interior runs
+    interior = runLens(2:end-1);
+    typical = max(1, median(double(interior)));
+    % Drop leading/trailing runs that are << typical (edge artifacts)
+    minKeep = max(2, typical * 0.4);
+    first = 1; last = numel(runLens);
+    if runLens(first) < minKeep, first = first + 1; end
+    if runLens(last)  < minKeep, last  = last  - 1; end
+    goodRuns = last - first + 1;       % number of runs after trimming
+    transitions = goodRuns - 1;         % runs = transitions + 1
+    N = transitions + 2;                % corner-fix accounts for +2
 end
