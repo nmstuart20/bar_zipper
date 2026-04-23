@@ -1,10 +1,9 @@
-function barcode_to_zip(imagePath, outputZipPath)
-% BARCODE_TO_ZIP  Decode a 2D barcode image produced by zip_to_barcode
-% back into its original zip file, correcting errors via Reed-Solomon.
+function b2f(imagePath, outPath)
+% Decode a 2D barcode image produced by file_to_barcode
+% back into its original file file, correcting errors via Reed-Solomon.
 %
-%   barcode_to_zip(imagePath, outputZipPath)
+%   b2f(imagePath, outPath)
 %
-
     % ---- 1. Load, binarize, crop quiet zone --------------------------
     % Load the image. Handle grayscale (uint8), RGB, logical, and
     % palette-indexed PNGs. Some imwrite paths in Octave/MATLAB save
@@ -53,30 +52,67 @@ function barcode_to_zip(imagePath, outputZipPath)
     [H, W] = size(bw);
 
     % ---- 2. Determine grid dimensions -------------------------------
-    % Count modules directly by examining the top and right timing
-    % patterns, which alternate black/white every module. This is more
-    % robust than measuring the thickness of the finder bars, which can
-    % be distorted by scanning, printing, or adjacent black data modules.
-    %
-    % Approach: take a thin strip adjacent to the edge, compute a
-    % majority-vote binary vector, run-length encode it, drop the first
-    % and last runs if they are much shorter than the median run length
-    % (edge-effect artifacts from cropping), and count the remaining
-    % transitions. For a symbol of N modules the result is N-2
-    % transitions (the corner-fix merges two modules at one end).
-    topBandH = max(3, round(H * 0.01));
-    topBand  = bw(1:topBandH, :);
-    topVec   = mean(double(topBand), 1) > 0.5;
-    N_top    = countTimingModules(topVec);
+    % Strategy:
+    %   (a) Estimate moduleSize from the thickness of the left and
+    %       bottom finder bars using per-column / per-row black-pixel
+    %       fractions (robust to scan speckle because we're counting
+    %       many pixels, not a single line).
+    %   (b) Sample individual rows WITHIN the top timing row (up to
+    %       moduleSize+2 rows from the top) and individual columns
+    %       within the right timing column. For each, count modules
+    %       using the alternating pattern.
+    %   (c) Take the MODE across all candidate N values. The true N
+    %       dominates because most samples within the timing region
+    %       vote for it.
 
-    rightBandW = max(3, round(W * 0.01));
-    rightBand  = bw(:, end-rightBandW+1:end);
-    rightVec   = mean(double(rightBand), 2) > 0.5;
-    N_right    = countTimingModules(rightVec(:)');
+    % (a) Estimate moduleSize from finder bars
+    colFrac = mean(bw, 1);     % fraction of column pixels that are black
+    rowFrac = mean(bw, 2);
+    msLeft = estimateFinderWidth(colFrac, 'forward');
+    msBot  = estimateFinderWidth(rowFrac(end:-1:1), 'forward');
+    if msLeft > 0 && msBot > 0
+        ms = min(msLeft, msBot);
+    elseif msLeft > 0
+        ms = msLeft;
+    elseif msBot > 0
+        ms = msBot;
+    else
+        ms = 0;
+    end
+    fprintf('moduleSize estimate: left=%d, bot=%d -> ms=%d\n', msLeft, msBot, ms);
+    if ms < 2
+        error(['Could not estimate module size from finder bars. ' ...
+               'The image may be inverted, too noisy, or missing ' ...
+               'its quiet zone.']);
+    end
 
-    N = max(N_top, N_right);
-    fprintf('timing: top -> N=%d, right -> N=%d, chosen N=%d\n', ...
-            N_top, N_right, N);
+    % (b) Sample rows/cols within the timing band
+    numSamp = min(ms + 2, min(H, 30));
+    topCands = zeros(1, 0);
+    for y = 1:min(numSamp, H)
+        N_y = countTimingModules(bw(y, :));
+        if N_y >= 10
+            topCands(end+1) = N_y; %#ok<AGROW>
+        end
+    end
+    rightCands = zeros(1, 0);
+    for x = max(1, W - numSamp + 1):W
+        N_x = countTimingModules(bw(:, x)');
+        if N_x >= 10
+            rightCands(end+1) = N_x; %#ok<AGROW>
+        end
+    end
+
+    % (c) Mode of the combined candidate list
+    allCands = [topCands, rightCands];
+    if isempty(allCands)
+        error(['No plausible timing-pattern readings found. ' ...
+               'The image may be corrupted, rotated, or missing ' ...
+               'its quiet zone.']);
+    end
+    N = modeOf(allCands);
+    fprintf('timing samples: top cands = [%s], right cands = [%s], mode N=%d\n', ...
+            num2str(topCands), num2str(rightCands), N);
 
     if N < 8
         error(['Module grid detection failed (N=%d). Make sure the ' ...
@@ -211,13 +247,13 @@ function barcode_to_zip(imagePath, outputZipPath)
         fprintf('CRC-32 OK (0x%08X)\n', storedCrc);
     end
 
-    % ---- 8. Write recovered zip --------------------------------------
-    fid = fopen(outputZipPath, 'wb');
-    if fid < 0, error('Could not open output: %s', outputZipPath); end
+    % ---- 8. Write recovered file --------------------------------------
+    fid = fopen(outPath, 'wb');
+    if fid < 0, error('Could not open output: %s', outPath); end
     fwrite(fid, payload, 'uint8');
     fclose(fid);
-    fprintf('Recovered zip written to %s (%d bytes)\n', ...
-            outputZipPath, numel(payload));
+    fprintf('Recovered file written to %s (%d bytes)\n', ...
+            outPath, numel(payload));
 end
 
 % ======================================================================
@@ -263,11 +299,19 @@ end
 
 % =====================================================================
 % Count modules in an alternating timing-pattern vector, robustly.
+%
 % The encoder forces the two corner modules of each timing row/col to
-% black, which merges the first and last modules into a longer run;
-% there are therefore N-2 transitions for a grid of N modules.
-% Run-length-encode the vector, drop short runs at the two ends that
-% come from cropping inaccuracy, and return transitions + 2.
+% black. Depending on the parity of N:
+%   - If mod(N-1, 2) == 1 (even N): the last module was already black
+%     so the corner fix is a no-op; only the START corner merges the
+%     first two modules. Raw runs = N - 1, transitions = N - 2.
+%   - If mod(N-1, 2) == 0 (odd N): the last module was white so the
+%     corner fix flips it to black, merging with the prior module.
+%     BOTH ends merge. Raw runs = N - 2, transitions = N - 3.
+%
+% We detect which case we're in by looking at the width of the first
+% and last remaining runs (after trimming edge-artifact shortness):
+% a merged corner is ~2 modules wide, a non-merged one is ~1 module.
 % =====================================================================
 function N = countTimingModules(vec)
     vec = logical(vec(:)');
@@ -280,15 +324,69 @@ function N = countTimingModules(vec)
     if numel(runLens) < 3
         N = numel(runLens) + 1; return;
     end
-    % Typical module length: median of interior runs
+    % Typical module length = median of INTERIOR runs (exclude the two
+    % ends, which may be merged corners or cropping artifacts)
     interior = runLens(2:end-1);
-    typical = max(1, median(double(interior)));
-    % Drop leading/trailing runs that are << typical (edge artifacts)
-    minKeep = max(2, typical * 0.4);
+    typical  = max(1, median(double(interior)));
+    % Trim leading/trailing runs that are clearly too short to be a
+    % real module (cropping noise, not a corner merge which is ~2x)
+    minKeep  = max(2, typical * 0.4);
     first = 1; last = numel(runLens);
     if runLens(first) < minKeep, first = first + 1; end
     if runLens(last)  < minKeep, last  = last  - 1; end
-    goodRuns = last - first + 1;       % number of runs after trimming
-    transitions = goodRuns - 1;         % runs = transitions + 1
-    N = transitions + 2;                % corner-fix accounts for +2
+    if last < first
+        N = 0; return;
+    end
+    % Classify the first and last remaining runs: merged (~2 modules
+    % wide) or single (~1 module wide). Threshold at 1.5x typical.
+    firstRatio  = double(runLens(first)) / typical;
+    lastRatio   = double(runLens(last))  / typical;
+    mergedStart = firstRatio >= 1.5;
+    mergedEnd   = lastRatio  >= 1.5;
+    good = last - first + 1;            % surviving run count
+    if mergedStart && mergedEnd
+        N = good + 2;                    % two merges, two extra modules
+    elseif mergedStart || mergedEnd
+        N = good + 1;                    % one merge
+    else
+        N = good;                        % no merges detected
+    end
+end
+
+% =====================================================================
+% Estimate the width (in pixels) of a solid finder bar, given a vector
+% of black-pixel fractions along the perpendicular axis. We look for
+% the first run of fractions >= 0.85 starting from the beginning of the
+% vector. Any leading below-threshold pixels are treated as cropping
+% slop and skipped.
+% =====================================================================
+function w = estimateFinderWidth(frac, direction)
+    frac = double(frac(:));
+    thresh = 0.85;
+    x = 1;
+    % Skip slop
+    while x <= numel(frac) && frac(x) < thresh
+        x = x + 1;
+    end
+    % Count consecutive mostly-black pixels
+    w = 0;
+    while x <= numel(frac) && frac(x) >= thresh
+        w = w + 1;
+        x = x + 1;
+    end
+end
+
+% =====================================================================
+% Mode of an integer vector (most frequent value). Breaks ties toward
+% the larger value, which matches our "when in doubt, prefer the higher
+% N" heuristic for barcode grids.
+% =====================================================================
+function m = modeOf(v)
+    v = v(:);
+    if isempty(v), m = 0; return; end
+    [vals, ~, grp] = unique(v);
+    cnts = accumarray(grp, 1);
+    maxCnt = max(cnts);
+    winners = vals(cnts == maxCnt);
+    m = max(winners);
 end

@@ -1,11 +1,10 @@
-function zip_to_barcode(zipPath, outputImagePath, moduleSize, nsym)
-% ZIP_TO_BARCODE  Encode a zip file into a printable 2D barcode image,
-% protected by Reed-Solomon error correction via the Communications Toolbox.
+function f2b(fPath, outputImagePath, moduleSize, nsym)
+% Encode a file into a printable 2D barcode image,
 %
-%   zip_to_barcode(zipPath, outputImagePath, moduleSize, nsym)
+%   f2b(fPath, outputImagePath, moduleSize, nsym)
 %
 %   Inputs:
-%     zipPath         - path to the .zip file to encode
+%     fPath         - path to the file to encode
 %     outputImagePath - path for the output PNG (e.g. 'barcode.png')
 %     moduleSize      - (optional) pixels per data module (default 8)
 %     nsym            - (optional) RS parity symbols per block
@@ -33,13 +32,13 @@ function zip_to_barcode(zipPath, outputImagePath, moduleSize, nsym)
     end
 
     % ---- 1. Read payload ---------------------------------------------
-    fid = fopen(zipPath, 'rb');
-    if fid < 0, error('Could not open file: %s', zipPath); end
+    fid = fopen(fPath, 'rb');
+    if fid < 0, error('Could not open file: %s', fPath); end
     payload = fread(fid, inf, 'uint8=>uint8');
     fclose(fid);
     payload = payload(:);
     nBytes = numel(payload);
-    fprintf('Read %d bytes from %s\n', nBytes, zipPath);
+    fprintf('Read %d bytes from %s\n', nBytes, fPath);
 
     % ---- 2. Inner stream: [len64 | payload | crc32] ------------------
     lenBytes = typecast(swapbytes(uint64(nBytes)), 'uint8');
